@@ -4,8 +4,10 @@
 # fail, and logs what happened.
 #
 # Usage: ./procwatch.sh [-i seconds] [config-file]
+#        ./procwatch.sh --report
 #
 # With -i the checks repeat every N seconds until stopped with Control + C.
+# With --report the log is summarized per process and nothing is checked.
 # Each config line is: name|start command|health check command
 
 set -u
@@ -13,6 +15,12 @@ set -u
 # Running from the script's own folder, so relative paths in the config
 # mean the same thing wherever the script is started from.
 cd "$(dirname "$0")" || exit 1
+
+MODE=watch
+if [[ "${1:-}" == "--report" ]]; then
+    MODE=report
+    shift
+fi
 
 INTERVAL=0
 if [[ "${1:-}" == "-i" ]]; then
@@ -40,6 +48,27 @@ mkdir -p "$STATE"
 # Writing one event to the screen and to the log file, with a time.
 log() {
     printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+}
+
+# Summarizing the log: for each process, how many crashes, unhealthy
+# episodes, restarts and give-ups, and the time of its last event.
+report() {
+    if [[ ! -s "$LOG" ]]; then
+        echo "procwatch: no events logged yet"
+        return
+    fi
+    awk '
+        { name = $3; sub(/:$/, "", name); seen[name] = 1; last[name] = $1 " " $2 }
+        $4 == "DOWN"       { down[name]++ }
+        $4 == "UNHEALTHY"  { unhealthy[name]++ }
+        $4 == "restarting" { restarts[name]++ }
+        $4 == "restart" && $5 == "limit" { gaveup[name]++ }
+        END {
+            printf "%-12s %7s %10s %9s %8s  %s\n", "process", "crashes", "unhealthy", "restarts", "gave up", "last event"
+            for (n in seen)
+                printf "%-12s %7d %10d %9d %8d  %s\n", n, down[n], unhealthy[n], restarts[n], gaveup[n], last[n]
+        }
+    ' "$LOG"
 }
 
 # Printing CPU percent and memory in MB for a process id. ps reports
@@ -122,6 +151,11 @@ check_once() {
         fi
     done < "$CONF"
 }
+
+if [[ "$MODE" == "report" ]]; then
+    report
+    exit 0
+fi
 
 check_once
 while (( INTERVAL > 0 )); do
