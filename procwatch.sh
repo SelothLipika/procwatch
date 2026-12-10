@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 #
-# procwatch.sh - watches a list of processes and reports crashes.
+# procwatch.sh - watches a list of processes, restarts them when they
+# fail, and logs what happened.
 #
-# Usage: ./procwatch.sh [config-file]
+# Usage: ./procwatch.sh [-i seconds] [config-file]
 #
+# With -i the checks repeat every N seconds until stopped with Control + C.
 # Each config line is: name|start command|health check command
 
 set -u
@@ -12,13 +14,33 @@ set -u
 # mean the same thing wherever the script is started from.
 cd "$(dirname "$0")" || exit 1
 
+INTERVAL=0
+if [[ "${1:-}" == "-i" ]]; then
+    INTERVAL="${2:-}"
+    if ! [[ "$INTERVAL" =~ ^[0-9]+$ ]] || (( INTERVAL < 1 )); then
+        echo "procwatch: -i needs a whole number of seconds" >&2
+        exit 1
+    fi
+    shift 2
+fi
+
 CONF="${1:-watch.conf}"
+LOG="procwatch.log"
+STATE=".state"
+MAX_RESTARTS=3
 
 # Refusing to run without a readable config file.
 if [[ ! -r "$CONF" ]]; then
     echo "procwatch: cannot read config '$CONF'" >&2
     exit 1
 fi
+
+mkdir -p "$STATE"
+
+# Writing one event to the screen and to the log file, with a time.
+log() {
+    printf '%s %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$*" | tee -a "$LOG"
+}
 
 # Printing CPU percent and memory in MB for a process id. ps reports
 # resident memory (rss) in kilobytes, so it is converted for display.
@@ -47,24 +69,62 @@ run_check() {
     return 124
 }
 
-# Reading the config line by line. IFS='|' splits each line at the bar
-# characters into three fields. Blank lines and comments are skipped,
-# and a line with a missing field is reported and skipped.
-while IFS='|' read -r name start health; do
-    [[ -z "$name" || "$name" == \#* ]] && continue
-
-    if [[ -z "$start" || -z "$health" ]]; then
-        echo "procwatch: skipping bad config line: $name" >&2
-        continue
+# Starting a process again. The number of restarts in a row is kept in a
+# small file per process, so the limit also holds between separate runs
+# of this script. The counter is cleared the next time the process is
+# seen healthy.
+restart_process() {
+    local name="$1" start="$2" count
+    count=$(cat "$STATE/$name.restarts" 2> /dev/null || echo 0)
+    if (( count >= MAX_RESTARTS )); then
+        log "$name: restart limit ($MAX_RESTARTS) reached, giving up"
+        return 1
     fi
-
-    pid=$(pgrep -x "$name" | head -n 1)
-    if [[ -z "$pid" ]]; then
-        echo "$name: DOWN"
-    elif run_check "$health" 3; then
-        echo "$name: healthy (pid $pid, $(usage_of "$pid"))"
+    echo $((count + 1)) > "$STATE/$name.restarts"
+    log "$name: restarting (attempt $((count + 1)) of $MAX_RESTARTS)"
+    nohup bash -c "$start" > /dev/null 2>&1 < /dev/null &
+    sleep 1
+    if pgrep -x "$name" > /dev/null; then
+        log "$name: back up"
     else
-        echo "$name: UNHEALTHY (pid $pid, check failed or timed out)"
+        log "$name: restart failed, process not found"
     fi
-done < "$CONF"
+}
 
+# One pass over every process in the config. IFS='|' splits each line at
+# the bar characters into three fields. Blank lines and comments are
+# skipped, and a line with a missing field is reported and skipped.
+check_once() {
+    local name start health pid
+    while IFS='|' read -r name start health; do
+        [[ -z "$name" || "$name" == \#* ]] && continue
+
+        if [[ -z "$start" || -z "$health" ]]; then
+            echo "procwatch: skipping bad config line: $name" >&2
+            continue
+        fi
+
+        pid=$(pgrep -x "$name" | head -n 1)
+        if [[ -z "$pid" ]]; then
+            log "$name: DOWN (process not found)"
+            restart_process "$name" "$start"
+        elif run_check "$health" 3; then
+            rm -f "$STATE/$name.restarts"
+            echo "$name: healthy (pid $pid, $(usage_of "$pid"))"
+        else
+            # A stopped process ignores SIGTERM until it is continued,
+            # so it is continued first and then asked to quit.
+            log "$name: UNHEALTHY (pid $pid), stopping it"
+            kill -CONT "$pid" 2> /dev/null
+            kill "$pid" 2> /dev/null
+            sleep 1
+            restart_process "$name" "$start"
+        fi
+    done < "$CONF"
+}
+
+check_once
+while (( INTERVAL > 0 )); do
+    sleep "$INTERVAL"
+    check_once
+done
