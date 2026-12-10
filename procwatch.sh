@@ -22,12 +22,19 @@ is_alive() {
     pgrep -x "$1" > /dev/null
 }
 
+# Printing CPU percent and memory in MB for a process id. ps reports
+# resident memory (rss) in kilobytes, so it is converted for display.
+usage_of() {
+    ps -o %cpu=,rss= -p "$1" | awk '{ printf "cpu=%s%% mem=%.1fMB", $1, $2 / 1024 }'
+}
+
 # Reading the config line by line. IFS='|' splits each line at the bar
 # characters into three fields. Blank lines and comments are skipped.
 while IFS='|' read -r name start health; do
     [[ -z "$name" || "$name" == \#* ]] && continue
-    if is_alive "$name"; then
-        echo "$name: alive"
+        pid=$(pgrep -x "$name" | head -n 1)
+    if [[ -n "$pid" ]]; then
+        echo "$name: alive (pid $pid, $(usage_of "$pid"))"
     else
         echo "$name: DOWN"
     fi
