@@ -33,9 +33,10 @@ if [[ "${1:-}" == "-i" ]]; then
 fi
 
 CONF="${1:-watch.conf}"
-LOG="procwatch.log"
-STATE=".state"
+LOG="${PROCWATCH_LOG:-procwatch.log}"
+STATE="${PROCWATCH_STATE:-.state}"
 MAX_RESTARTS=3
+START_WAIT="${PROCWATCH_START_WAIT:-5}"
 
 # Refusing to run without a readable config file.
 if [[ ! -r "$CONF" ]]; then
@@ -71,6 +72,21 @@ report() {
     ' "$LOG"
 }
 
+# Finding the pid of a live process with exactly this name. A process
+# that has died but not yet been cleaned up by its parent (a zombie, state
+# Z) still shows up in pgrep, so it is skipped. Prints the pid and returns
+# 0, or returns 1 when there is none.
+find_pid() {
+    local p st
+    for p in $(pgrep -x "$1"); do
+        st=$(ps -o stat= -p "$p" 2> /dev/null)
+        [[ "$st" == Z* ]] && continue
+        echo "$p"
+        return 0
+    done
+    return 1
+}
+
 # Printing CPU percent and memory in MB for a process id. ps reports
 # resident memory (rss) in kilobytes, so it is converted for display.
 usage_of() {
@@ -103,7 +119,7 @@ run_check() {
 # of this script. The counter is cleared the next time the process is
 # seen healthy.
 restart_process() {
-    local name="$1" start="$2" count
+    local name="$1" start="$2" count i
     count=$(cat "$STATE/$name.restarts" 2> /dev/null || echo 0)
     if (( count >= MAX_RESTARTS )); then
         log "$name: restart limit ($MAX_RESTARTS) reached, giving up"
@@ -112,8 +128,15 @@ restart_process() {
     echo $((count + 1)) > "$STATE/$name.restarts"
     log "$name: restarting (attempt $((count + 1)) of $MAX_RESTARTS)"
     nohup bash -c "$start" > /dev/null 2>&1 < /dev/null &
-    sleep 1
-    if pgrep -x "$name" > /dev/null; then
+
+    # Some programs take a moment to start, for example while the system
+    # checks a new program on its first run. The check repeats every 0.1
+    # seconds for up to START_WAIT seconds before giving up.
+    for ((i = 0; i < START_WAIT * 10; i++)); do
+        find_pid "$name" > /dev/null && break
+        sleep 0.1
+    done
+    if find_pid "$name" > /dev/null; then
         log "$name: back up"
     else
         log "$name: restart failed, process not found"
@@ -133,7 +156,7 @@ check_once() {
             continue
         fi
 
-        pid=$(pgrep -x "$name" | head -n 1)
+        pid=$(find_pid "$name")
         if [[ -z "$pid" ]]; then
             log "$name: DOWN (process not found)"
             restart_process "$name" "$start"
