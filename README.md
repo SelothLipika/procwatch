@@ -1,5 +1,7 @@
 # procwatch
 
+[![CI](https://github.com/SelothLipika/procwatch/actions/workflows/ci.yml/badge.svg)](https://github.com/SelothLipika/procwatch/actions/workflows/ci.yml)
+
 A small shell script that watches processes, restarts them when they crash or stop responding, and keeps a log you can summarize. It runs on macOS and Linux with plain bash, `pgrep` and `ps`, and needs nothing else installed.
 
 I built it as a learning project to practice process handling, timeouts and testing in shell. It was written to watch the daemon from my [fw-rule-engine](https://github.com/SelothLipika/fw-rule-engine) project, but it works with any process.
